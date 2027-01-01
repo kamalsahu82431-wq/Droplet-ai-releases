@@ -1,0 +1,147 @@
+name: Build and publish DROPLET APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release version tag"
+        required: true
+        default: "v1.0.0"
+        type: string
+      source_ref:
+        description: "Branch, tag, or commit in the private source repository"
+        required: true
+        default: "main"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release workflow
+        uses: actions/checkout@v4
+
+      - name: Verify required release secrets exist
+        env:
+          SOURCE_REPO_READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          test -n "$SOURCE_REPO_READ_TOKEN" || { echo "::error::Missing SOURCE_REPO_READ_TOKEN"; exit 1; }
+          test -n "$GOOGLE_SERVICES_JSON_BASE64" || { echo "::error::Missing GOOGLE_SERVICES_JSON_BASE64"; exit 1; }
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "::error::Missing ANDROID_KEYSTORE_BASE64"; exit 1; }
+          test -n "$STORE_PASSWORD" || { echo "::error::Missing STORE_PASSWORD"; exit 1; }
+          test -n "$KEY_PASSWORD" || { echo "::error::Missing KEY_PASSWORD"; exit 1; }
+          test -n "$ANDROID_SIGNING_CERT_SHA256" || { echo "::error::Missing ANDROID_SIGNING_CERT_SHA256"; exit 1; }
+
+      - name: Check out private Android source
+        uses: actions/checkout@v4
+        with:
+          repository: kamalsahu82431-wq/Droplet-ai-
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: source
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Install Android platform and build tools
+        run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Prepare Firebase and existing release signing files
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > source/app/google-services.json
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/droplet-upload-key.jks"
+          test -s source/app/google-services.json
+          test -s "$RUNNER_TEMP/droplet-upload-key.jks"
+          keytool -list -keystore "$RUNNER_TEMP/droplet-upload-key.jks" -storepass "$STORE_PASSWORD" -alias upload >/dev/null
+
+      - name: Run unit tests and build signed release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/droplet-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle -p source testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Verify package identity, version, and signing certificate
+        env:
+          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          apk="source/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          actual_package="$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          test "$actual_package" = "com.aistudio.droplet.srjmwk"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$apk" | grep -q "versionCode='1' versionName='1.0'"
+          actual_cert="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+          expected_cert="$(printf '%s' "$ANDROID_SIGNING_CERT_SHA256" | tr -d '[:space:]:' | tr '[:lower:]' '[:upper:]')"
+          test -n "$actual_cert"
+          test "$actual_cert" = "$expected_cert"
+          mkdir -p dist
+          cp "$apk" dist/DROPLET-1.0.0.apk
+          (cd dist && sha256sum DROPLET-1.0.0.apk > DROPLET-1.0.0.apk.sha256)
+
+      - name: Verify APK installation and launch
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb install dist/DROPLET-1.0.0.apk
+            adb shell monkey -p com.aistudio.droplet.srjmwk 1
+            sleep 5
+            adb shell pidof com.aistudio.droplet.srjmwk
+
+      - name: Publish public GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "DROPLET ${{ inputs.release_tag }}"
+          target_commitish: main
+          body: |
+            DROPLET – Srajan Mineral Water, Android release.
+
+            - Android 7.0 (API 24) or later.
+            - Package: `com.aistudio.droplet.srjmwk`.
+            - Unit tests passed; the signed APK was installed and launched on an Android emulator.
+            - Verify the download with `sha256sum -c DROPLET-1.0.0.apk.sha256`.
+          files: |
+            dist/DROPLET-1.0.0.apk
+            dist/DROPLET-1.0.0.apk.sha256
+
+      - name: Verify anonymous APK download
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/kamalsahu82431-wq/Droplet-ai-releases/releases/download/${RELEASE_TAG}/DROPLET-1.0.0.apk"
+          curl --fail --location --silent --show-error "$url" --output "$RUNNER_TEMP/DROPLET-1.0.0.apk"
+          cmp dist/DROPLET-1.0.0.apk "$RUNNER_TEMP/DROPLET-1.0.0.apk"
+          echo "Anonymous download verified: $url" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release: https://github.com/kamalsahu82431-wq/Droplet-ai-releases/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
+          cat dist/DROPLET-1.0.0.apk.sha256 >> "$GITHUB_STEP_SUMMARY"
