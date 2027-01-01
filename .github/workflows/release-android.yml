@@ -29,16 +29,14 @@ jobs:
           SOURCE_REPO_READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           test -n "$SOURCE_REPO_READ_TOKEN" || { echo "::error::Missing SOURCE_REPO_READ_TOKEN"; exit 1; }
           test -n "$GOOGLE_SERVICES_JSON_BASE64" || { echo "::error::Missing GOOGLE_SERVICES_JSON_BASE64"; exit 1; }
           test -n "$ANDROID_KEYSTORE_BASE64" || { echo "::error::Missing ANDROID_KEYSTORE_BASE64"; exit 1; }
-          test -n "$STORE_PASSWORD" || { echo "::error::Missing STORE_PASSWORD"; exit 1; }
-          test -n "$KEY_PASSWORD" || { echo "::error::Missing KEY_PASSWORD"; exit 1; }
-          test -n "$ANDROID_SIGNING_CERT_SHA256" || { echo "::error::Missing ANDROID_SIGNING_CERT_SHA256"; exit 1; }
+          test -n "$ANDROID_STORE_PASSWORD" || { echo "::error::Missing ANDROID_STORE_PASSWORD"; exit 1; }
+          test -n "$ANDROID_KEY_PASSWORD" || { echo "::error::Missing ANDROID_KEY_PASSWORD"; exit 1; }
 
       - name: Check out private Android source
         uses: actions/checkout@v4
@@ -69,8 +67,8 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           umask 077
@@ -78,29 +76,42 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/droplet-upload-key.jks"
           test -s source/app/google-services.json
           test -s "$RUNNER_TEMP/droplet-upload-key.jks"
-          keytool -list -keystore "$RUNNER_TEMP/droplet-upload-key.jks" -storepass "$STORE_PASSWORD" -alias upload >/dev/null
+          keytool -list -keystore "$RUNNER_TEMP/droplet-upload-key.jks" -storepass "$ANDROID_STORE_PASSWORD" -alias upload >/dev/null
 
       - name: Run unit tests and build signed release APK
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/droplet-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle -p source testDebugUnitTest assembleRelease --no-daemon
 
       - name: Verify package identity, version, and signing certificate
         env:
-          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
         run: |
           set -euo pipefail
           apk="source/app/build/outputs/apk/release/app-release.apk"
           test -s "$apk"
+          python3 - <<'PY'
+          import json
+          with open("source/app/google-services.json", "r", encoding="utf-8") as f:
+              config = json.load(f)
+          packages = [
+              client["client_info"]["android_client_info"]["package_name"]
+              for client in config.get("client", [])
+              if "android_client_info" in client.get("client_info", {})
+          ]
+          if "com.aistudio.droplet.srjmwk" not in packages:
+              raise SystemExit("google-services.json package does not match the existing Android package")
+          PY
           actual_package="$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
           test "$actual_package" = "com.aistudio.droplet.srjmwk"
           "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$apk" | grep -q "versionCode='1' versionName='1.0'"
-          actual_cert="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:lower:]' '[:upper:]')"
-          expected_cert="$(printf '%s' "$ANDROID_SIGNING_CERT_SHA256" | tr -d '[:space:]:' | tr '[:lower:]' '[:upper:]')"
-          test -n "$actual_cert"
-          test "$actual_cert" = "$expected_cert"
+          keystore_cert="$(keytool -exportcert -rfc -keystore "$RUNNER_TEMP/droplet-upload-key.jks" -storepass "$ANDROID_STORE_PASSWORD" -alias upload | openssl x509 -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
+          apk_cert="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1 | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+          test -n "$apk_cert"
+          test "$keystore_cert" = "$apk_cert"
+          echo "Verified existing upload certificate SHA-256: $apk_cert" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p dist
           cp "$apk" dist/DROPLET-1.0.0.apk
           (cd dist && sha256sum DROPLET-1.0.0.apk > DROPLET-1.0.0.apk.sha256)

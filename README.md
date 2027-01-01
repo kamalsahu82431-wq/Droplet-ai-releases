@@ -11,9 +11,8 @@ Before running **Actions → Build and publish DROPLET APK → Run workflow**, a
 | `SOURCE_REPO_READ_TOKEN` | Fine-grained token with read-only Contents access to the private `Droplet-ai-` source repository |
 | `GOOGLE_SERVICES_JSON_BASE64` | Base64-encoded production `app/google-services.json` for this app's Firebase project |
 | `ANDROID_KEYSTORE_BASE64` | Base64-encoded, already-configured release keystore; do not generate or replace the production key |
-| `STORE_PASSWORD` | Existing keystore password |
-| `KEY_PASSWORD` | Existing `upload` alias key password |
-| `ANDROID_SIGNING_CERT_SHA256` | SHA-256 certificate fingerprint for that existing `upload` key |
+| `ANDROID_STORE_PASSWORD` | Existing keystore password |
+| `ANDROID_KEY_PASSWORD` | Existing `upload` alias key password |
 
 Encode the existing files locally with `base64 -w0 app/google-services.json` and `base64 -w0 my-upload-key.jks`, then enter the output directly into the corresponding secret field. Never paste these values into an issue, commit, workflow input, or chat. The signing certificate fingerprint can be read locally with `keytool -list -v -keystore my-upload-key.jks -alias upload`; do not share the keystore passwords.
 
